@@ -2,12 +2,16 @@ local M = {}
 
 local config = require("simpleui.config")
 local api = vim.api
-local uv = vim.uv or vim.loop
+local uv = vim.uv
 local has_devicons, devicons = pcall(require, "nvim-web-devicons")
 
 local state = {
   lsp_progress = {},
   sep_cache = {},
+  hl_exists_cache = {},
+  hl_bg_cache = {},
+  filesize_cache = {},
+  cwd_name = nil,
 }
 
 local separators = {
@@ -24,7 +28,7 @@ local modes = {
   ["no"] = { "O-PENDING", "Normal" },
   ["nov"] = { "O-PENDING", "Normal" },
   ["noV"] = { "O-PENDING", "Normal" },
-  ["noCTRL-V"] = { "O-PENDING", "Normal" },
+  ["no" .. string.char(22)] = { "O-PENDING", "Normal" },
   ["niI"] = { "NORMAL", "Normal" },
   ["niR"] = { "NORMAL", "Normal" },
   ["niV"] = { "NORMAL", "Normal" },
@@ -34,6 +38,7 @@ local modes = {
   [string.char(22)] = { "V-BLOCK", "Visual" },
   ["vs"] = { "VISUAL", "Visual" },
   ["Vs"] = { "V-LINE", "Visual" },
+  [string.char(22) .. "s"] = { "V-BLOCK", "Visual" },
   -- Insert
   ["i"] = { "INSERT", "Insert" },
   ["ic"] = { "INSERT", "Insert" },
@@ -91,8 +96,15 @@ local function escape_statusline(text)
 end
 
 local function hl_exists(name)
+  local cached = state.hl_exists_cache[name]
+  if cached ~= nil then
+    return cached
+  end
+
   local ok, spec = pcall(api.nvim_get_hl, 0, { name = name, link = false })
-  return ok and spec ~= nil and next(spec) ~= nil
+  local exists = ok and spec ~= nil and next(spec) ~= nil
+  state.hl_exists_cache[name] = exists
+  return exists
 end
 
 local function hl(name, fallback)
@@ -121,12 +133,15 @@ end
 
 local function hl_bg(name, fallback)
   local resolved = hl_name(name, fallback)
-  local ok, spec = pcall(api.nvim_get_hl, 0, { name = resolved, link = false })
-  if not ok or spec == nil then
-    return nil
+  local cached = state.hl_bg_cache[resolved]
+  if cached ~= nil then
+    return cached or nil
   end
 
-  return spec.bg
+  local ok, spec = pcall(api.nvim_get_hl, 0, { name = resolved, link = false })
+  local bg = (ok and spec ~= nil and spec.bg) or false
+  state.hl_bg_cache[resolved] = bg
+  return bg or nil
 end
 
 local function transition_sep(direction, from_group, to_group)
@@ -166,28 +181,7 @@ local function get_diagnostic_count(level)
 end
 
 local function get_attached_lsp_clients(bufnr)
-  local ok, clients = pcall(vim.lsp.get_clients, { bufnr = bufnr })
-  if ok then
-    return clients
-  end
-
-  if vim.lsp.buf_get_clients == nil then
-    return {}
-  end
-
-  ok, clients = pcall(vim.lsp.buf_get_clients, bufnr)
-  if not ok or clients == nil then
-    return {}
-  end
-
-  local result = {}
-  for _, client in pairs(clients) do
-    if client ~= nil then
-      table.insert(result, client)
-    end
-  end
-
-  return result
+  return vim.lsp.get_clients({ bufnr = bufnr })
 end
 
 local function get_attached_lsp_name(bufnr)
@@ -340,27 +334,25 @@ local function statusline_bg_hl()
 end
 
 function M.diagnostics()
-  if not rawget(vim, "lsp") then
-    return nil
-  end
+  local counts = vim.diagnostic.count(stbufnr())
 
   local parts = {}
-  local err_count = get_diagnostic_count(vim.diagnostic.severity.ERROR)
+  local err_count = counts[vim.diagnostic.severity.ERROR] or 0
   if err_count > 0 then
     table.insert(parts, hl("St_lspError") .. " " .. err_count .. " ")
   end
 
-  local warn_count = get_diagnostic_count(vim.diagnostic.severity.WARN)
+  local warn_count = counts[vim.diagnostic.severity.WARN] or 0
   if warn_count > 0 then
     table.insert(parts, hl("St_lspWarning") .. " " .. warn_count .. " ")
   end
 
-  local hint_count = get_diagnostic_count(vim.diagnostic.severity.HINT)
+  local hint_count = counts[vim.diagnostic.severity.HINT] or 0
   if hint_count > 0 then
     table.insert(parts, hl("St_LspHints", "St_lspHints") .. "󰛩 " .. hint_count .. " ")
   end
 
-  local info_count = get_diagnostic_count(vim.diagnostic.severity.INFO)
+  local info_count = counts[vim.diagnostic.severity.INFO] or 0
   if info_count > 0 then
     table.insert(parts, hl("St_LspInfo", "St_lspInfo") .. "󰋼 " .. info_count .. " ")
   end
@@ -394,22 +386,25 @@ function M.filesize()
     return nil
   end
 
-  local path = api.nvim_buf_get_name(stbufnr())
-  if path == "" then
+  local bufnr = stbufnr()
+  local cached = state.filesize_cache[bufnr]
+  if cached == nil then
+    local path = api.nvim_buf_get_name(bufnr)
+    local stat = path ~= "" and uv and uv.fs_stat(path) or nil
+    if stat ~= nil and stat.type == "file" then
+      local formatted = format_file_size(stat.size)
+      cached = formatted ~= "" and formatted or false
+    else
+      cached = false
+    end
+    state.filesize_cache[bufnr] = cached
+  end
+
+  if not cached then
     return nil
   end
 
-  local stat = uv and uv.fs_stat(path)
-  if stat == nil then
-    return nil
-  end
-
-  local formatted = format_file_size(stat.size)
-  if formatted == "" then
-    return nil
-  end
-
-  return segment("St_filesize", "  " .. formatted .. " ")
+  return segment("St_filesize", "  " .. cached .. " ")
 end
 
 function M.git()
@@ -422,14 +417,17 @@ function M.git()
   local modified = status.modified and status.modified > 0 and ("  " .. status.modified) or ""
   local removed = status.deleted and status.deleted > 0 and ("  " .. status.deleted) or ""
 
-  return segment("St_git", hl("St_gitIcons")
-    .. "  "
-    .. hl("St_git")
-    .. escape_statusline(status.branch)
-    .. added
-    .. modified
-    .. removed
-    .. " ")
+  return segment(
+    "St_git",
+    hl("St_gitIcons")
+      .. "  "
+      .. hl("St_git")
+      .. escape_statusline(status.branch)
+      .. added
+      .. modified
+      .. removed
+      .. " "
+  )
 end
 
 function M.lsp()
@@ -455,18 +453,43 @@ function M.lsp()
   return segment("St_Lsp", "  " .. hl("St_LspMsg") .. label)
 end
 
-function M.cwd()
-  if vim.o.columns < settings().min_width.cwd or uv == nil or uv.cwd == nil then
-    return nil
-  end
-
-  local name = uv.cwd()
+local function update_cwd_cache()
+  local name = uv and uv.cwd and uv.cwd() or nil
   if name == nil then
+    state.cwd_name = false
+    return
+  end
+
+  state.cwd_name = escape_statusline(basename(name) or name)
+end
+
+function M.cwd()
+  if vim.o.columns < settings().min_width.cwd then
     return nil
   end
 
-  name = escape_statusline(basename(name) or name)
-  return segment("St_cwd_text", hl("St_cwd_icon") .. " 󰉋 " .. hl("St_cwd_text") .. name .. " ")
+  if state.cwd_name == nil then
+    update_cwd_cache()
+  end
+
+  if not state.cwd_name then
+    return nil
+  end
+
+  return segment("St_cwd_text", hl("St_cwd_icon") .. " 󰉋 " .. hl("St_cwd_text") .. state.cwd_name .. " ")
+end
+
+function M.remote()
+  if not (vim.env.SSH_TTY or vim.env.SSH_CONNECTION) then
+    return nil
+  end
+
+  local host = (uv and uv.os_gethostname and uv.os_gethostname()) or vim.fn.hostname()
+  if not host or host == "" then
+    return nil
+  end
+
+  return segment("StatusLineRemote", " 󰣀 " .. escape_statusline(host) .. " ")
 end
 
 function M.linecol()
@@ -489,6 +512,7 @@ local renderers = {
   diagnostics = M.diagnostics,
   lsp = M.lsp,
   cwd = M.cwd,
+  remote = M.remote,
   linecol = M.linecol,
   cursor = M.cursor,
   ["%="] = function()
@@ -594,6 +618,7 @@ end
 
 function M.start()
   local group = api.nvim_create_augroup("SimpleUiStatusline", { clear = true })
+  update_cwd_cache()
 
   if vim.fn.exists("##LspProgress") == 1 then
     api.nvim_create_autocmd("LspProgress", {
@@ -616,10 +641,24 @@ function M.start()
     end,
   })
 
+  api.nvim_create_autocmd("DirChanged", {
+    group = group,
+    callback = update_cwd_cache,
+  })
+
+  api.nvim_create_autocmd({ "BufWritePost", "FileChangedShellPost", "BufDelete", "BufWipeout" }, {
+    group = group,
+    callback = function(event)
+      state.filesize_cache[event.buf] = nil
+    end,
+  })
+
   api.nvim_create_autocmd("ColorScheme", {
     group = group,
     callback = function()
       state.sep_cache = {}
+      state.hl_exists_cache = {}
+      state.hl_bg_cache = {}
       redraw_status()
     end,
   })

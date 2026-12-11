@@ -1,168 +1,126 @@
 local M = {}
 
-local uv = vim.uv or vim.loop
+local uv = vim.uv
 local state = {
   is_updating = false,
+  pending_update = false,
+  active_job = nil,
+  session_timer = nil,
 }
-
-local function safe_read_stop(pipe)
-  if pipe == nil or pipe:is_closing() then
-    return
-  end
-
-  pcall(pipe.read_stop, pipe)
-end
 
 local function safe_close(handle)
   if handle ~= nil and not handle:is_closing() then
+    pcall(handle.stop, handle)
     handle:close()
   end
-end
-
-local function spawn_git(args, on_exit)
-  local stdout_pipe = uv.new_pipe(false)
-  local stderr_pipe = uv.new_pipe(false)
-  if stdout_pipe == nil or stderr_pipe == nil then
-    safe_close(stdout_pipe)
-    safe_close(stderr_pipe)
-    return false
-  end
-
-  local stdout_chunks = {}
-  local stderr_chunks = {}
-  local handle
-
-  handle = uv.spawn("git", {
-    args = args,
-    stdio = { nil, stdout_pipe, stderr_pipe },
-  }, function(code, signal)
-    vim.schedule(function()
-      safe_read_stop(stdout_pipe)
-      safe_read_stop(stderr_pipe)
-      safe_close(stdout_pipe)
-      safe_close(stderr_pipe)
-      safe_close(handle)
-      on_exit(code, signal, table.concat(stdout_chunks), table.concat(stderr_chunks))
-    end)
-  end)
-
-  if handle == nil then
-    safe_close(stdout_pipe)
-    safe_close(stderr_pipe)
-    return false
-  end
-
-  stdout_pipe:read_start(function(err, data)
-    if err ~= nil then
-      safe_read_stop(stdout_pipe)
-      return
-    end
-    if data ~= nil then
-      table.insert(stdout_chunks, data)
-    end
-  end)
-
-  stderr_pipe:read_start(function(err, data)
-    if err ~= nil then
-      safe_read_stop(stderr_pipe)
-      return
-    end
-    if data ~= nil then
-      table.insert(stderr_chunks, data)
-    end
-  end)
-
-  return true
 end
 
 local function redraw_status()
   vim.cmd("redrawstatus")
 end
 
-local function parse_status_counts(output)
-  local counts = { modified = 0, added = 0, deleted = 0 }
-  local lines = vim.split(output, "\n", { trimempty = true })
+local function parse_branch_header(header)
+  if not header or not header:match("^## ") then
+    return nil
+  end
 
-  for _, line in ipairs(lines) do
-    local index_status = line:sub(1, 1)
-    local worktree_status = line:sub(2, 2)
-    local result = line:sub(1, 2)
+  local branch = header:match("^## No commits yet on (.+)$") or header:match("^## Initial commit on (.+)$")
+  if branch then
+    return vim.trim(branch)
+  end
 
-    if result == "??" or index_status == "A" or worktree_status == "A" then
-      counts.added = counts.added + 1
-    end
-    if index_status == "M" or worktree_status == "M" then
-      counts.modified = counts.modified + 1
-    end
-    if index_status == "D" or worktree_status == "D" then
-      counts.deleted = counts.deleted + 1
+  if header:match("^## HEAD %(") then
+    return "HEAD"
+  end
+
+  branch = header:match("^## (.-)%.%.%.") or header:match("^## (.+)$")
+  return branch and vim.trim(branch) or nil
+end
+
+local function parse_status_output(output)
+  local info = { modified = 0, added = 0, deleted = 0 }
+  local lines = vim.split(output or "", "\n", { trimempty = true })
+
+  for index, line in ipairs(lines) do
+    if index == 1 and line:sub(1, 3) == "## " then
+      info.branch = parse_branch_header(line)
+    else
+      local index_status = line:sub(1, 1)
+      local worktree_status = line:sub(2, 2)
+      local result = line:sub(1, 2)
+
+      if result == "??" or index_status == "A" or worktree_status == "A" then
+        info.added = info.added + 1
+      end
+      if index_status == "M" or worktree_status == "M" then
+        info.modified = info.modified + 1
+      end
+      if index_status == "D" or worktree_status == "D" then
+        info.deleted = info.deleted + 1
+      end
     end
   end
 
-  return counts
+  return info
 end
+
+local trigger_update
 
 local function finish_update(info)
   vim.g.git_status_info = info
   state.is_updating = false
+  state.active_job = nil
   redraw_status()
-end
 
-local function async_get_git_branch_name(counts)
-  local ok = spawn_git({ "symbolic-ref", "--short", "HEAD" }, function(code, signal, stdout)
-    if code == 0 and signal == 0 then
-      counts.branch = vim.trim(stdout)
-    end
-
-    finish_update(counts)
-  end)
-
-  if not ok then
-    finish_update(counts)
+  if state.pending_update then
+    state.pending_update = false
+    trigger_update()
   end
 end
 
-local function async_get_git_status_counts()
-  local ok = spawn_git({ "status", "--porcelain=v1", "--no-renames" }, function(code, signal, stdout)
-    if code ~= 0 or signal ~= 0 then
-      finish_update(vim.g.git_status_info)
-      return
-    end
-
-    async_get_git_branch_name(parse_status_counts(stdout))
-  end)
-
-  if not ok then
-    finish_update(vim.g.git_status_info)
-  end
-end
-
-local function async_check_is_git_repo()
+trigger_update = function()
   if state.is_updating then
+    state.pending_update = true
     return
   end
 
   state.is_updating = true
-  local ok = spawn_git({ "rev-parse", "--is-inside-work-tree" }, function(code, signal, stdout)
-    if code == 0 and signal == 0 and vim.trim(stdout) == "true" then
-      async_get_git_status_counts()
-      return
-    end
+  local ok, job = pcall(vim.system, { "git", "status", "--porcelain=v1", "--branch", "--no-renames" }, {
+    text = true,
+    cwd = vim.fn.getcwd(),
+  }, function(result)
+    vim.schedule(function()
+      if result.code ~= 0 or result.signal ~= 0 then
+        finish_update(nil)
+        return
+      end
 
-    finish_update(nil)
+      finish_update(parse_status_output(result.stdout))
+    end)
   end)
 
   if not ok then
-    finish_update(vim.g.git_status_info)
+    finish_update(nil)
+    return
   end
-end
 
-local function trigger_update()
-  async_check_is_git_repo()
+  state.active_job = job
 end
 
 function M.refresh()
   trigger_update()
+end
+
+local function cleanup()
+  state.pending_update = false
+  if state.session_timer ~= nil then
+    safe_close(state.session_timer)
+    state.session_timer = nil
+  end
+  if state.active_job ~= nil then
+    pcall(state.active_job.kill, state.active_job, 15)
+    state.active_job = nil
+  end
 end
 
 function M.start(opts)
@@ -182,18 +140,31 @@ function M.start(opts)
     pattern = "*",
     group = group,
     callback = function()
+      if state.session_timer ~= nil then
+        safe_close(state.session_timer)
+        state.session_timer = nil
+      end
+
       local timer = uv.new_timer()
       if timer == nil then
         trigger_update()
         return
       end
 
+      state.session_timer = timer
       timer:start(settings.session_load_delay, 0, function()
-        timer:stop()
         safe_close(timer)
+        if state.session_timer == timer then
+          state.session_timer = nil
+        end
         vim.schedule(trigger_update)
       end)
     end,
+  })
+
+  vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = group,
+    callback = cleanup,
   })
 
   trigger_update()

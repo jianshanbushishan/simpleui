@@ -13,6 +13,7 @@ local autocmd = api.nvim_create_autocmd
 local set_hl = api.nvim_set_hl
 
 local highlight_cache = {}
+local icon_cache = {}
 
 local function is_listed_buffer(bufnr)
   return api.nvim_buf_is_valid(bufnr) and get_opt("buflisted", { buf = bufnr })
@@ -52,6 +53,7 @@ end
 
 local function reset_highlights()
   highlight_cache = {}
+  icon_cache = {}
 end
 
 local function remove_initial_empty_buffer(bufs)
@@ -116,10 +118,16 @@ local function get_buffer_icon(name, line_highlight, is_current)
   local icon_highlight = ensure_highlight("DevIconDefault", line_highlight, is_current)
 
   if has_devicons and name ~= "No Name" then
-    local devicon, devicon_hl = devicons.get_icon(name)
-    if devicon then
-      icon = devicon
-      icon_highlight = ensure_highlight(devicon_hl, line_highlight, is_current)
+    local cached = icon_cache[name]
+    if cached == nil then
+      local devicon, devicon_hl = devicons.get_icon(name)
+      cached = devicon and { icon = devicon, hl = devicon_hl } or false
+      icon_cache[name] = cached
+    end
+
+    if cached then
+      icon = cached.icon
+      icon_highlight = ensure_highlight(cached.hl, line_highlight, is_current)
     end
   end
 
@@ -201,6 +209,19 @@ end
 
 function M.close_buffer(bufnr)
   bufnr = bufnr or cur_buf()
+  if not api.nvim_buf_is_valid(bufnr) then
+    return
+  end
+
+  if bufnr ~= cur_buf() then
+    if vim.bo[bufnr].buflisted then
+      pcall(vim.cmd, "confirm bd" .. bufnr)
+    else
+      pcall(vim.cmd, "bw" .. bufnr)
+    end
+    vim.cmd("redrawtabline")
+    return
+  end
 
   if vim.bo[bufnr].buftype == "terminal" then
     vim.cmd(vim.bo[bufnr].buflisted and "set nobl | enew" or "hide")
@@ -209,25 +230,25 @@ function M.close_buffer(bufnr)
     local bufhidden = vim.bo[bufnr].bufhidden
 
     if api.nvim_win_get_config(0).zindex then
-      vim.cmd("bw")
+      pcall(vim.cmd, "bw")
       return
     elseif curbuf_index and #(vim.t.bufs or {}) > 1 then
       local new_index = curbuf_index == #vim.t.bufs and -1 or 1
       vim.cmd("b" .. vim.t.bufs[curbuf_index + new_index])
     elseif not vim.bo[bufnr].buflisted then
       local tmpbufnr = (vim.t.bufs or {})[1]
-      if tmpbufnr ~= nil then
+      if tmpbufnr ~= nil and api.nvim_buf_is_valid(tmpbufnr) then
         api.nvim_set_current_win(fn.bufwinid(bufnr))
         api.nvim_set_current_buf(tmpbufnr)
       end
-      vim.cmd("bw" .. bufnr)
+      pcall(vim.cmd, "bw" .. bufnr)
       return
     else
       vim.cmd("enew")
     end
 
     if bufhidden ~= "delete" then
-      vim.cmd("confirm bd" .. bufnr)
+      pcall(vim.cmd, "confirm bd" .. bufnr)
     end
   end
 
@@ -262,7 +283,7 @@ function M.start()
     group = group,
     callback = track_buffer,
   })
-  autocmd("BufDelete", {
+  autocmd({ "BufDelete", "BufWipeout" }, {
     group = group,
     callback = untrack_buffer,
   })
@@ -274,8 +295,20 @@ end
 
 local function listed_normal_buffers()
   return vim.tbl_filter(function(bufnr)
-    return get_opt("buftype", { buf = bufnr }) == ""
+    return get_opt("buftype", { buf = bufnr }) == "" and get_opt("filetype", { buf = bufnr }) ~= "directory"
   end, sync_buffers())
+end
+
+local function bufs_equal(a, b)
+  if type(a) ~= "table" or type(b) ~= "table" or #a ~= #b then
+    return false
+  end
+  for i = 1, #a do
+    if a[i] ~= b[i] then
+      return false
+    end
+  end
+  return true
 end
 
 local function fit_entries_to_columns(entries, max_width, current_bufnr)
@@ -340,10 +373,13 @@ end
 
 function M.setup()
   local entries = {}
+  local normal_bufs = listed_normal_buffers()
 
-  vim.t.bufs = listed_normal_buffers()
+  if not bufs_equal(vim.t.bufs, normal_bufs) then
+    vim.t.bufs = normal_bufs
+  end
 
-  for idx, bufnr in ipairs(vim.t.bufs) do
+  for idx, bufnr in ipairs(normal_bufs) do
     local width, text = M.format_buf(bufnr, idx)
     table.insert(entries, {
       bufnr = bufnr,
